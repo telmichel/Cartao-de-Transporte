@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from types import TracebackType
-from typing import Callable, Iterator, Optional, TypeVar, Union
+from typing import Callable, Iterator, Optional, Sequence, TypeVar, Union
 
 from cartao import (
     MAX_RECARGA,
@@ -69,6 +69,10 @@ class BancoInvalido(ArmazenamentoError):
 
 class BancoIndisponivel(ArmazenamentoError):
     """Não deu para usar o arquivo agora (em uso, sem permissão...). Não mexemos nele."""
+
+
+class CartaoJaTemMovimentos(ArmazenamentoError):
+    """Só dá para importar num cartão sem movimentações (senão contaria em dobro)."""
 
 
 def _traduzir(erro: sqlite3.Error) -> ArmazenamentoError:
@@ -298,19 +302,22 @@ class Repositorio:
             agora=self._agora,
         )
 
+    def _insert(self, item: Lancamento) -> None:
+        self._con.execute(
+            "INSERT INTO movimentos (quando, tipo, tarifa, valor, saldo_apos) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                item.quando.isoformat(timespec="seconds"),
+                item.tipo,
+                item.tarifa,
+                item.valor,
+                item.saldo_apos,
+            ),
+        )
+
     def _gravar(self, cartao: Cartao) -> None:
         for item in cartao.novos:
-            self._con.execute(
-                "INSERT INTO movimentos (quando, tipo, tarifa, valor, saldo_apos) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (
-                    item.quando.isoformat(timespec="seconds"),
-                    item.tipo,
-                    item.tarifa,
-                    item.valor,
-                    item.saldo_apos,
-                ),
-            )
+            self._insert(item)
         self._con.execute("UPDATE config SET valor = ? WHERE chave = 'tarifa'", (cartao.tarifa,))
 
     # ---- API pública ----------------------------------------------------
@@ -330,6 +337,31 @@ class Repositorio:
             resultado = operacao(cartao)
             self._gravar(cartao)
         return resultado
+
+    def importar(
+        self, saldo_inicial: int, tarifa: Tarifa, lancamentos: Sequence[Lancamento]
+    ) -> None:
+        """Traz um cartão de fora (ex.: o saldo.json antigo) para este banco.
+
+        Só funciona se o cartão ainda não tem movimentações. É tudo ou nada:
+        se algo não bater, nada é gravado. O teto de saldo não vale aqui: quem
+        tinha mais que o teto continua com o seu dinheiro (só não consegue
+        recarregar de novo enquanto estiver acima dele).
+        """
+        with self._transacao("BEGIN IMMEDIATE"):
+            total = self._con.execute("SELECT COUNT(*) FROM movimentos").fetchone()[0]
+            if total:
+                raise CartaoJaTemMovimentos(
+                    "este cartão já tem movimentações. Para importar mesmo assim, "
+                    "use --resetar junto (isso apaga o cartão atual)."
+                )
+            self._con.execute(
+                "UPDATE config SET valor = ? WHERE chave = 'saldo_inicial'", (str(saldo_inicial),)
+            )
+            self._con.execute("UPDATE config SET valor = ? WHERE chave = 'tarifa'", (tarifa,))
+            for item in lancamentos:
+                self._insert(item)
+            _validar(self._con)  # se não "fechar", levanta e desfaz tudo
 
     def extrato(self, limite: int = 10) -> tuple[list[Lancamento], int]:
         """Últimos ``limite`` lançamentos (do mais antigo ao mais novo) e o total."""

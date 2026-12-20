@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,7 +12,7 @@ from typing import Callable, Iterator, Optional
 
 from armazenamento import abrir
 from cartao_onibus import conversar, executar_cli, main
-from util_testes import Relogio
+from util_testes import JSON_ANTIGO, Relogio
 
 PROGRAMA = Path(__file__).resolve().with_name("cartao_onibus.py")
 
@@ -210,6 +211,98 @@ class TestProgramaDeTerminal(unittest.TestCase):
             codigo = main(["--sem-salvar"])
         self.assertEqual(codigo, 0)
         self.assertIn("Até logo", saida.getvalue())
+
+
+class TestImportacaoNoPrograma(unittest.TestCase):
+    """O saldo.json fica "ao lado do programa", então copiamos o programa para uma pasta de teste."""
+
+    ARQUIVOS = ["cartao_onibus.py", "cartao.py", "armazenamento.py", "importacao.py"]
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.pasta = Path(self.tmp.name)
+        for nome in self.ARQUIVOS:
+            shutil.copy(PROGRAMA.with_name(nome), self.pasta / nome)
+        self.legado = self.pasta / "saldo.json"
+        self.legado.write_text(JSON_ANTIGO, encoding="utf-8")
+
+    def rodar(self, entrada: str, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(self.pasta / "cartao_onibus.py"), *args],
+            input=entrada,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=60,
+        )
+
+    def test_importa_o_saldo_json_ao_lado_do_programa(self):
+        r = self.rodar("e\ns\n", "--importar-json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Importei 4 movimentações", r.stdout)
+        self.assertIn("O arquivo antigo foi mantido", r.stdout)
+        self.assertIn("Extrato (últimos 4 de 4)", r.stdout)
+        self.assertIn("Saldo final: R$ 24,80", r.stdout)
+        self.assertEqual(self.legado.read_text(encoding="utf-8"), JSON_ANTIGO)  # intacto
+
+    def test_cartao_importado_e_lembrado_na_proxima_vez(self):
+        self.rodar("s\n", "--importar-json")
+        r = self.rodar("s\n")
+        self.assertIn("Saldo recuperado", r.stdout)
+        self.assertIn("Saldo final: R$ 24,80", r.stdout)
+        self.assertNotIn("Achei um saldo.json", r.stdout)  # já tem movimentações: sem dica
+
+    def test_dica_quando_ha_saldo_json_e_cartao_vazio(self):
+        r = self.rodar("s\n")
+        self.assertIn("Achei um saldo.json de versões antigas", r.stdout)
+        self.assertIn("--importar-json", r.stdout)
+        self.assertIn("Saldo final: R$ 20,00", r.stdout)  # sem importar, nada muda sozinho
+
+    def test_sem_saldo_json_nao_ha_dica(self):
+        self.legado.unlink()
+        self.assertNotIn("saldo.json", self.rodar("s\n").stdout)
+
+    def test_caminho_explicito(self):
+        outro = self.pasta / "backup_antigo.json"
+        self.legado.rename(outro)
+        r = self.rodar("s\n", "--importar-json", str(outro))
+        self.assertIn("Importei 4 movimentações de backup_antigo.json", r.stdout)
+
+    def test_recusa_se_o_cartao_ja_tem_movimentacoes(self):
+        self.rodar("\ns\n")  # cria cartão novo e paga uma viagem
+        r = self.rodar("s\n", "--importar-json")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("já tem movimentações", r.stdout)
+        self.assertIn("--resetar", r.stdout)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertIn("Saldo final: R$ 16,20", self.rodar("s\n").stdout)  # cartão intacto
+
+    def test_resetar_junto_substitui_o_cartao(self):
+        self.rodar("\ns\n")
+        r = self.rodar("s\n", "--importar-json", "--resetar")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Saldo final: R$ 24,80", r.stdout)
+
+    def test_arquivos_ruins_dao_erro_claro_sem_traceback(self):
+        casos = {
+            "json quebrado": "{ nao e json",
+            "saldo que não fecha": JSON_ANTIGO.replace('"saldo": "24.80"', '"saldo": "99.99"'),
+            "valor em formato estranho": JSON_ANTIGO.replace('"saldo": "24.80"', '"saldo": "1e5"'),
+        }
+        for nome, conteudo in casos.items():
+            with self.subTest(nome):
+                self.legado.write_text(conteudo, encoding="utf-8")
+                r = self.rodar("s\n", "--importar-json", "--resetar")
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("Não consegui importar", r.stdout)
+                self.assertNotIn("Traceback", r.stderr)
+
+    def test_arquivo_inexistente(self):
+        r = self.rodar("s\n", "--importar-json", str(self.pasta / "nao_existe.json"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Não consegui importar", r.stdout)
+        self.assertNotIn("Traceback", r.stderr)
 
 
 if __name__ == "__main__":

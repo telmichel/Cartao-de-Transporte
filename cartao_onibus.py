@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Callable, Optional, Sequence
 
 from armazenamento import ArmazenamentoError, Repositorio, abrir
+from importacao import ler_json_antigo
 from cartao import (
     MAX_RECARGA,
     PASSAGEM,
@@ -34,6 +35,7 @@ Entrada = Callable[[str], str]
 Saida = Callable[[str], None]
 
 ARQUIVO_PADRAO = Path(__file__).resolve().with_name("cartao.sqlite3")
+ARQUIVO_LEGADO = Path(__file__).resolve().with_name("saldo.json")  # formato das versões antigas
 LANCAMENTOS_NO_EXTRATO = 10
 
 DESCRICAO = {"viagem": "Viagem", "integracao": "Integração", "recarga": "Recarga"}
@@ -89,6 +91,17 @@ def criar_parser() -> argparse.ArgumentParser:
         "--resetar",
         action="store_true",
         help="apaga o cartão salvo e começa um novo",
+    )
+    parser.add_argument(
+        "--importar-json",
+        nargs="?",
+        const=ARQUIVO_LEGADO,
+        default=None,
+        type=Path,
+        metavar="CAMINHO",
+        help=f"traz o saldo e o extrato de um {ARQUIVO_LEGADO.name} das versões antigas "
+        f"(sem CAMINHO, usa o {ARQUIVO_LEGADO.name} ao lado do programa). Só funciona "
+        "num cartão sem movimentações; o arquivo antigo é mantido",
     )
     return parser
 
@@ -243,9 +256,27 @@ def executar_cli(
         saida("👋 Até logo!")
 
 
+def importar_json(repo: Repositorio, origem: Path, saida: Saida) -> None:
+    """Traz um saldo.json antigo para o cartão. Levanta erro se algo não servir."""
+    dados = ler_json_antigo(origem)
+    repo.importar(dados.saldo_inicial, dados.tarifa, dados.lancamentos)
+    saida(
+        f"📥 Importei {plural(len(dados.lancamentos), 'movimentação', 'movimentações')} "
+        f"de {origem.name} | saldo: {em_reais(dados.saldo)} | tarifa {dados.tarifa}. "
+        "O arquivo antigo foi mantido."
+    )
+
+
 def _apagar_cartao(caminho: Path) -> None:
     for arquivo in (caminho, caminho.with_name(caminho.name + "-journal")):
         arquivo.unlink(missing_ok=True)
+
+
+def _cartao_vazio(repo: Repositorio) -> bool:
+    try:
+        return repo.extrato(1)[1] == 0
+    except CartaoError:
+        return False
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -271,6 +302,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 1
 
     with repo:
+        if args.importar_json is not None:
+            try:
+                importar_json(repo, args.importar_json, print)
+            except (OSError, CartaoError) as erro:
+                print(f"❌ Não consegui importar: {getattr(erro, 'strerror', None) or erro}")
+                return 1
+        elif caminho is not None and ARQUIVO_LEGADO.exists() and _cartao_vazio(repo):
+            print(
+                f"💡 Achei um {ARQUIVO_LEGADO.name} de versões antigas. Para trazer o saldo e "
+                "o extrato para este cartão, saia e rode:  python cartao_onibus.py --importar-json"
+            )
         executar_cli(repo, aviso=aviso)
     return 0
 

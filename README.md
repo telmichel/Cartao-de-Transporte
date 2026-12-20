@@ -56,6 +56,7 @@ python cartao_onibus.py --saldo-inicial 50       # saldo de um cartão NOVO
 python cartao_onibus.py --arquivo meu_cartao.sqlite3   # onde guardar o cartão
 python cartao_onibus.py --sem-salvar             # não usa arquivo (só nesta execução)
 python cartao_onibus.py --resetar                # apaga o cartão salvo e recomeça
+python cartao_onibus.py --importar-json          # traz o saldo.json de versões antigas
 ```
 
 ## Onde fica o cartão
@@ -81,7 +82,30 @@ viagens = saldo gravado) pega erros e edições descuidadas, mas **não é
 segurança**: quem editar o saldo *e* o extrato de forma consistente passa. É um
 cartão de brinquedo. 🙂
 
-O `saldo.json` das versões antigas não é importado.
+## Trazendo o saldo de versões antigas
+
+As primeiras versões guardavam o cartão num `saldo.json`. Para trazer o saldo, a
+tarifa e o extrato para o SQLite:
+
+```bash
+python cartao_onibus.py --importar-json                    # usa o saldo.json ao lado do programa
+python cartao_onibus.py --importar-json caminho/antigo.json   # ou outro arquivo
+```
+
+- Se o programa encontrar um `saldo.json` e o cartão ainda estiver vazio, ele só
+  **avisa** como importar. Nada é importado sozinho.
+- O arquivo antigo **é mantido**, intacto.
+- Só funciona num cartão **sem movimentações** (senão tudo seria contado em
+  dobro). Para substituir um cartão que já tem uso, junte `--resetar`, que
+  **apaga o cartão atual**.
+- O arquivo é conferido por inteiro antes de entrar: formato dos valores
+  (`"16.20"`), tipos, datas e se o extrato "fecha" (cada saldo precisa ser o
+  anterior mais ou menos a movimentação). É tudo ou nada: se algo não bater, nada é
+  gravado.
+- As versões antigas guardavam só as últimas 500 movimentações; o saldo de
+  partida é calculado a partir da primeira que sobrou.
+- Se o saldo antigo passar de R$ 2.000,00, ele é mantido (você não perde
+  dinheiro), mas só dá para recarregar de novo quando ficar abaixo do teto.
 
 ## Testes
 
@@ -92,9 +116,10 @@ python -m unittest -v
 ```
 
 Os testes cobrem as regras, o armazenamento (inclusive várias threads
-gravando ao mesmo tempo e bancos adulterados) e o programa rodando de verdade.
+gravando ao mesmo tempo e bancos adulterados), a importação e o programa rodando
+de verdade.
 Se você tiver o `mypy`, `python -m mypy --strict cartao.py armazenamento.py
-cartao_onibus.py` também passa sem erros.
+importacao.py cartao_onibus.py` também passa sem erros.
 
 ## Organização
 
@@ -102,6 +127,7 @@ cartao_onibus.py` também passa sem erros.
 |----------------------|--------------------------------------------------------------------|
 | `cartao.py`          | regras do cartão e leitura de valores (sem `print`, sem banco)     |
 | `armazenamento.py`   | gravação em SQLite, transações e quarentena de arquivos ruins      |
+| `importacao.py`      | leitura e conferência do `saldo.json` das versões antigas          |
 | `cartao_onibus.py`   | interface de terminal (menu, mensagens, argumentos)                |
 | `test_*.py`          | testes (`util_testes.py` só tem um relógio falso para eles)        |
 
