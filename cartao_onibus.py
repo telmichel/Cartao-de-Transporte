@@ -3,132 +3,109 @@
 Execute com:  python cartao_onibus.py
 Ajuda:        python cartao_onibus.py --help
 
-As regras ficam em cartao.py; aqui só há a conversa com o usuário.
+As regras ficam em cartao.py e o armazenamento (SQLite) em armazenamento.py;
+aqui só há a conversa com o usuário.
 """
 
 from __future__ import annotations
 
 import argparse
 import sys
-from decimal import Decimal
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional, Sequence
 
+from armazenamento import ArmazenamentoError, Repositorio, abrir
 from cartao import (
+    MAX_RECARGA,
     PASSAGEM,
-    RECARGA_MAXIMA,
     SALDO_INICIAL,
-    TARIFAS,
     Cartao,
     CartaoError,
     Lancamento,
-    SaldoInsuficiente,
-    ValorInvalido,
-    carregar,
-    formatar,
-    parse_recarga,
-    parse_valor,
+    Tarifa,
+    converter_para_centavos,
+    em_reais,
     plural,
-    salvar,
+    validar_passagem,
+    validar_saldo_inicial,
 )
 
-ARQUIVO_PADRAO = Path(__file__).resolve().with_name("saldo.json")
+Entrada = Callable[[str], str]
+Saida = Callable[[str], None]
+
+ARQUIVO_PADRAO = Path(__file__).resolve().with_name("cartao.sqlite3")
 LANCAMENTOS_NO_EXTRATO = 10
 
 DESCRICAO = {"viagem": "Viagem", "integracao": "Integração", "recarga": "Recarga"}
+PROXIMA_TARIFA: dict[Tarifa, Tarifa] = {"inteira": "meia", "meia": "inteira"}
 
 
 # --------------------------------------------------------------------------
 # Argumentos de linha de comando
 # --------------------------------------------------------------------------
-def _valor_arg(minimo_exclusivo: bool):
-    def converter(texto: str) -> Decimal:
+def _valor_arg(validar: Callable[[int], int]) -> Callable[[str], int]:
+    def converter(texto: str) -> int:
         try:
-            valor = parse_valor(texto)
-        except ValorInvalido as erro:
-            raise argparse.ArgumentTypeError(f"valor inválido: {texto!r}. {erro}")
-        if valor < 0 or (minimo_exclusivo and valor == 0):
-            raise argparse.ArgumentTypeError(
-                f"o valor precisa ser {'maior que' if minimo_exclusivo else 'pelo menos'} zero"
-            )
-        return valor
+            return validar(converter_para_centavos(texto))
+        except CartaoError as erro:
+            raise argparse.ArgumentTypeError(f"{texto!r}: {erro}") from None
 
     return converter
 
 
 def criar_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Simulador de cartão de ônibus. O saldo é guardado em arquivo "
-        "entre uma execução e outra.",
+        description="Simulador de cartão de ônibus. O saldo é guardado num arquivo "
+        "SQLite entre uma execução e outra.",
     )
     parser.add_argument(
         "--passagem",
-        type=_valor_arg(minimo_exclusivo=True),
+        type=_valor_arg(validar_passagem),
         default=PASSAGEM,
         metavar="VALOR",
-        help=f"preço da passagem inteira (padrão: {formatar(PASSAGEM)})",
+        help=f"preço da passagem inteira (padrão: {em_reais(PASSAGEM)})",
     )
     parser.add_argument(
         "--saldo-inicial",
-        type=_valor_arg(minimo_exclusivo=False),
+        type=_valor_arg(validar_saldo_inicial),
         default=SALDO_INICIAL,
         metavar="VALOR",
-        help=f"saldo de um cartão novo (padrão: {formatar(SALDO_INICIAL)}); "
-        "ignorado se já existe saldo salvo",
+        help=f"saldo de um cartão NOVO (padrão: {em_reais(SALDO_INICIAL)}); "
+        "ignorado se já existe cartão salvo",
     )
     parser.add_argument(
         "--arquivo",
         type=Path,
         default=ARQUIVO_PADRAO,
         metavar="CAMINHO",
-        help=f"onde guardar o saldo (padrão: {ARQUIVO_PADRAO.name} ao lado do programa)",
+        help=f"onde guardar o cartão (padrão: {ARQUIVO_PADRAO.name} ao lado do programa)",
     )
     parser.add_argument(
         "--sem-salvar",
         action="store_true",
-        help="não lê nem grava arquivo: o saldo vale só nesta execução",
+        help="não usa arquivo: o cartão vale só nesta execução",
     )
     parser.add_argument(
         "--resetar",
         action="store_true",
-        help="apaga o saldo salvo e começa um cartão novo",
+        help="apaga o cartão salvo e começa um novo",
     )
     return parser
 
 
 # --------------------------------------------------------------------------
-# Salvamento (nunca derruba o programa)
-# --------------------------------------------------------------------------
-class Salvador:
-    def __init__(self, caminho: Optional[Path]) -> None:
-        self.caminho = caminho
-        self._avisou = False
-
-    def __call__(self, cartao: Cartao) -> None:
-        if self.caminho is None:
-            return
-        try:
-            salvar(cartao, self.caminho)
-        except OSError as erro:
-            if not self._avisou:
-                self._avisou = True
-                print(
-                    f"⚠️ Não consegui salvar o saldo ({erro.strerror or erro}). "
-                    "Ele vale só nesta execução."
-                )
-
-
-# --------------------------------------------------------------------------
 # Telas
 # --------------------------------------------------------------------------
-def mostrar_status(cartao: Cartao) -> None:
+def mostrar_status(cartao: Cartao, saida: Saida) -> None:
     viagens = plural(cartao.viagens_possiveis(), "viagem", "viagens")
-    print(
-        f"\n💳 Saldo: {formatar(cartao.saldo)} | tarifa {cartao.tarifa} "
-        f"({formatar(cartao.valor_da_tarifa())}) | dá para fazer {viagens}"
+    saida(
+        f"\n💳 Saldo: {em_reais(cartao.saldo)} | tarifa {cartao.tarifa} "
+        f"({em_reais(cartao.valor_da_tarifa())}) | dá para fazer {viagens}"
     )
     if cartao.integracao_disponivel():
-        print("🔁 Integração disponível: a próxima viagem sai de graça!")
+        saida("🔁 Integração disponível: a próxima viagem sai de graça!")
+    elif cartao.faltam() > 0:
+        saida(f"⚠️ Saldo insuficiente para a próxima viagem. Faltam {em_reais(cartao.faltam())}.")
 
 
 def _linha_extrato(lancamento: Lancamento) -> str:
@@ -138,120 +115,163 @@ def _linha_extrato(lancamento: Lancamento) -> str:
     if lancamento.tipo != "recarga":
         nome += f" ({lancamento.tarifa})"
     return (
-        f"{quando} | {nome:<22} | {sinal + formatar(lancamento.valor):>11} "
-        f"| saldo {formatar(lancamento.saldo_apos)}"
+        f"{quando} | {nome:<22} | {sinal + em_reais(lancamento.valor):>13} "
+        f"| saldo {em_reais(lancamento.saldo_apos)}"
     )
 
 
-def mostrar_extrato(cartao: Cartao) -> None:
-    if not cartao.historico:
-        print("🧾 Ainda não há movimentações.")
+def mostrar_extrato(repo: Repositorio, saida: Saida) -> None:
+    recentes, total = repo.extrato(LANCAMENTOS_NO_EXTRATO)
+    if not recentes:
+        saida("🧾 Ainda não há movimentações.")
         return
-    recentes = cartao.historico[-LANCAMENTOS_NO_EXTRATO:]
-    print(f"🧾 Extrato (últimos {len(recentes)} de {len(cartao.historico)}):")
+    saida(f"🧾 Extrato (últimos {len(recentes)} de {total}):")
     for lancamento in recentes:
-        print("  " + _linha_extrato(lancamento))
+        saida("  " + _linha_extrato(lancamento))
 
 
-def pagar(cartao: Cartao) -> None:
+# --------------------------------------------------------------------------
+# Ações (cada uma é uma transação no banco)
+# --------------------------------------------------------------------------
+def pagar(repo: Repositorio, saida: Saida) -> None:
     try:
-        lancamento = cartao.pagar_viagem()
-    except SaldoInsuficiente as erro:
-        print(f"❌ {erro}")
+        lancamento = repo.executar(lambda cartao: cartao.pagar_viagem())
+    except CartaoError as erro:  # saldo insuficiente ou banco indisponível
+        saida(f"❌ {erro}")
         return
     if lancamento.tipo == "integracao":
-        print(f"🔁 Integração! Viagem grátis. Saldo atual: {formatar(cartao.saldo)}")
+        saida(f"🔁 Integração! Viagem grátis. Saldo atual: {em_reais(lancamento.saldo_apos)}")
     else:
-        print(f"✅ Passagem paga! Saldo atual: {formatar(cartao.saldo)}")
+        saida(f"✅ Passagem paga! Saldo atual: {em_reais(lancamento.saldo_apos)}")
 
 
-def recarregar(cartao: Cartao) -> None:
-    texto = input(f"Quanto deseja recarregar? (máx. {formatar(RECARGA_MAXIMA)}) R$ ")
-    try:
-        cartao.recarregar(parse_recarga(texto))
-    except ValorInvalido as erro:
-        print(f"⚠️ Valor inválido. {erro}")
+def recarregar(repo: Repositorio, entrada: Entrada, saida: Saida) -> None:
+    """Pede o valor até ser válido; Enter vazio cancela."""
+    while True:
+        texto = entrada(f"Quanto deseja recarregar? (máx. {em_reais(MAX_RECARGA)}, Enter cancela) R$ ")
+        if not texto.strip():
+            saida("Recarga cancelada.")
+            return
+        try:
+            valor = converter_para_centavos(texto)
+            lancamento = repo.executar(lambda cartao: cartao.recarregar(valor))
+        except ArmazenamentoError as erro:
+            saida(f"❌ {erro}")
+            return
+        except CartaoError as erro:
+            saida(f"⚠️ {erro}")
+            continue
+        saida(f"💰 Recarga feita! Saldo atual: {em_reais(lancamento.saldo_apos)}")
         return
-    print(f"💰 Recarga feita! Saldo atual: {formatar(cartao.saldo)}")
 
 
-def alternar_tarifa(cartao: Cartao) -> None:
-    atual = TARIFAS.index(cartao.tarifa)
-    cartao.trocar_tarifa(TARIFAS[(atual + 1) % len(TARIFAS)])
-    print(
-        f"🎫 Tarifa {cartao.tarifa}: passagem de {formatar(cartao.valor_da_tarifa())}."
-    )
+def alternar_tarifa(repo: Repositorio, saida: Saida) -> None:
+    def operacao(cartao: Cartao) -> tuple[Tarifa, int]:
+        cartao.trocar_tarifa(PROXIMA_TARIFA[cartao.tarifa])
+        return cartao.tarifa, cartao.valor_da_tarifa()
+
+    try:
+        tarifa, valor = repo.executar(operacao)
+    except CartaoError as erro:
+        saida(f"❌ {erro}")
+        return
+    saida(f"🎫 Tarifa {tarifa}: passagem de {em_reais(valor)}.")
 
 
 # --------------------------------------------------------------------------
 # Programa
 # --------------------------------------------------------------------------
-def conversar(cartao: Cartao, salvar_cartao: Salvador) -> None:
+def conversar(repo: Repositorio, entrada: Entrada, saida: Saida) -> None:
     """Loop do menu. Ctrl+D / Ctrl+C encerram sem traceback."""
     try:
         while True:
-            mostrar_status(cartao)
-            opcao = input(
+            try:
+                mostrar_status(repo.carregar(), saida)
+            except CartaoError as erro:
+                saida(f"❌ {erro}")
+                return
+            opcao = entrada(
                 "[Enter] pagar passagem | [r] recarregar | [e] extrato | "
                 "[t] trocar tarifa | [s] sair: "
             ).strip().lower()
 
-            if opcao == "":
-                pagar(cartao)
-                salvar_cartao(cartao)
-            elif opcao == "r":
-                recarregar(cartao)
-                salvar_cartao(cartao)
-            elif opcao == "e":
-                mostrar_extrato(cartao)
-            elif opcao == "t":
-                alternar_tarifa(cartao)
-                salvar_cartao(cartao)
-            elif opcao == "s":
-                break
+            if opcao in ("", "p", "pagar"):
+                pagar(repo, saida)
+            elif opcao in ("r", "recarregar"):
+                recarregar(repo, entrada, saida)
+            elif opcao in ("e", "extrato"):
+                try:
+                    mostrar_extrato(repo, saida)
+                except CartaoError as erro:
+                    saida(f"❌ {erro}")
+            elif opcao in ("t", "tarifa"):
+                alternar_tarifa(repo, saida)
+            elif opcao in ("s", "sair"):
+                return
             else:
-                print("⚠️ Opção inválida.")
+                saida("⚠️ Opção inválida.")
     except (EOFError, KeyboardInterrupt):
-        print()  # Ctrl+D (fim da entrada) ou Ctrl+C: sai com elegância
+        saida("")  # Ctrl+D (fim da entrada) ou Ctrl+C: sai com elegância
 
 
-def main(argv: Optional[list[str]] = None) -> int:
+def executar_cli(
+    repo: Repositorio,
+    *,
+    entrada: Optional[Entrada] = None,
+    saida: Optional[Saida] = None,
+    aviso: Optional[str] = None,
+) -> None:
+    # Resolvidos aqui (e não como valor padrão) para pegar o input/print atuais:
+    # um padrão `= input` ficaria preso ao input de quando a função foi definida.
+    entrada = entrada or input
+    saida = saida or print
+    saida("🚌 Bem-vindo ao simulador de cartão de ônibus!")
+    if aviso:
+        saida(f"⚠️ {aviso}")
+    else:
+        try:
+            if repo.extrato(1)[1] > 0:
+                saida("💾 Saldo recuperado da última vez.")
+        except CartaoError:
+            pass  # o loop abaixo mostra o problema, se houver
+
+    conversar(repo, entrada, saida)
+
+    try:
+        saida(f"👋 Até logo! Saldo final: {em_reais(repo.carregar().saldo)}")
+    except CartaoError:
+        saida("👋 Até logo!")
+
+
+def _apagar_cartao(caminho: Path) -> None:
+    for arquivo in (caminho, caminho.with_name(caminho.name + "-journal")):
+        arquivo.unlink(missing_ok=True)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
     args = criar_parser().parse_args(argv)
 
     # Evita erro de acentuação/emojis em consoles Windows
+    reconfigurar = getattr(sys.stdout, "reconfigure", None)
+    if callable(reconfigurar):
+        try:
+            reconfigurar(encoding="utf-8")
+        except (OSError, ValueError):
+            pass
+
+    caminho: Optional[Path] = None if args.sem_salvar else args.arquivo
+
     try:
-        sys.stdout.reconfigure(encoding="utf-8")
-    except Exception:
-        pass
+        if args.resetar and caminho is not None:
+            _apagar_cartao(caminho)
+            print("🧹 Cartão salvo apagado. Começando um cartão novo.")
+        repo, aviso = abrir(caminho, saldo_inicial=args.saldo_inicial, passagem=args.passagem)
+    except (OSError, CartaoError) as erro:
+        print(f"❌ Não consegui abrir o cartão: {getattr(erro, 'strerror', None) or erro}")
+        return 1
 
-    caminho = None if args.sem_salvar else args.arquivo
-
-    if args.resetar and caminho is not None:
-        try:
-            caminho.unlink(missing_ok=True)
-            print("🧹 Saldo salvo apagado. Começando um cartão novo.")
-        except OSError as erro:
-            print(f"❌ Não consegui apagar {caminho}: {erro.strerror or erro}")
-            return 1
-
-    if caminho is None:
-        cartao, aviso = Cartao(args.saldo_inicial, args.passagem), None
-    else:
-        try:
-            cartao, aviso = carregar(caminho, args.saldo_inicial, args.passagem)
-        except (OSError, CartaoError) as erro:
-            print(f"❌ Não consegui ler {caminho}: {getattr(erro, 'strerror', None) or erro}")
-            return 1
-
-    print("🚌 Bem-vindo ao simulador de cartão de ônibus!")
-    if aviso:
-        print(f"⚠️ {aviso}")
-    elif cartao.historico:
-        print("💾 Saldo recuperado da última vez.")
-
-    conversar(cartao, Salvador(caminho))
-
-    print(f"👋 Até logo! Saldo final: {formatar(cartao.saldo)}")
+    with repo:
+        executar_cli(repo, aviso=aviso)
     return 0
 
 

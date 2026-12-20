@@ -1,97 +1,123 @@
-"""Regras do cartão de ônibus.
+"""Regras do cartão de ônibus (domínio puro).
 
-Aqui não há print() nem input(): só a lógica, para ser fácil de testar.
-A interface de terminal fica em cartao_onibus.py.
+Aqui não há print, input nem banco de dados: só regras, fáceis de testar.
+Todo dinheiro é um ``int`` em CENTAVOS (R$ 3,80 = 380). Nunca float.
 
-Valores em dinheiro usam Decimal (nunca float) e sempre têm 2 casas.
+A tela fica em cartao_onibus.py e o armazenamento em armazenamento.py.
 """
 
 from __future__ import annotations
 
-import json
-import os
-import tempfile
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
-from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Final, Literal, Optional
 
-CENTAVO = Decimal("0.01")
-SALDO_INICIAL = Decimal("20.00")
-PASSAGEM = Decimal("3.80")
-RECARGA_MAXIMA = Decimal("500.00")
-JANELA_INTEGRACAO = timedelta(hours=2)
-MAX_HISTORICO = 500  # lançamentos guardados; os mais antigos são descartados
-VERSAO_ARQUIVO = 1
+Tarifa = Literal["inteira", "meia"]
+TipoLancamento = Literal["viagem", "integracao", "recarga"]
 
-TARIFAS = ("inteira", "meia")
-TIPOS = ("viagem", "integracao", "recarga")
+SALDO_INICIAL: Final = 2_000  # R$ 20,00
+PASSAGEM: Final = 380  # R$ 3,80
+MAX_RECARGA: Final = 50_000  # R$ 500,00 por recarga
+MAX_SALDO: Final = 200_000  # R$ 2.000,00 no cartão
+JANELA_INTEGRACAO: Final = timedelta(hours=2)
+
+_MILHAR_BR: Final = re.compile(r"(\d{1,3}(?:\.\d{3})+),(\d{1,2})", re.ASCII)
+_SIMPLES: Final = re.compile(r"(\d+)(?:[,.](\d{1,2}))?", re.ASCII)
 
 
 # --------------------------------------------------------------------------
 # Erros
 # --------------------------------------------------------------------------
 class CartaoError(Exception):
-    """Base de todos os erros deste módulo."""
+    """Base de todos os erros esperados do programa."""
 
 
-class ValorInvalido(CartaoError):
-    """Valor em dinheiro que não faz sentido (texto, negativo, infinito...)."""
+class ValorInvalido(CartaoError, ValueError):
+    """Valor em dinheiro malformado, nulo ou negativo."""
+
+
+class LimiteExcedido(CartaoError, ValueError):
+    """A operação passaria de um teto (por recarga ou de saldo)."""
 
 
 class SaldoInsuficiente(CartaoError):
-    def __init__(self, saldo: Decimal, valor: Decimal) -> None:
+    def __init__(self, saldo: int, valor: int) -> None:
         super().__init__(
-            f"Saldo insuficiente! Você tem {formatar(saldo)} "
-            f"e a passagem custa {formatar(valor)}."
+            f"Saldo insuficiente! Você tem {em_reais(saldo)} "
+            f"e a passagem custa {em_reais(valor)}."
         )
         self.saldo = saldo
         self.valor = valor
 
 
-class ArquivoInvalido(CartaoError):
-    """O arquivo de saldo existe, mas está corrompido ou incoerente."""
+# --------------------------------------------------------------------------
+# Dinheiro
+# --------------------------------------------------------------------------
+def _inteiro(valor: object, nome: str) -> int:
+    """Erro de programação (não de usuário): só int puro, nunca bool/float."""
+    if isinstance(valor, bool) or not isinstance(valor, int):
+        raise TypeError(f"'{nome}' deve ser int em centavos, recebido {type(valor).__name__}.")
+    return valor
 
 
-# --------------------------------------------------------------------------
-# Utilidades de dinheiro
-# --------------------------------------------------------------------------
-def formatar(valor: Decimal) -> str:
-    """Transforma Decimal('16.2') em 'R$ 16,20' (padrão brasileiro)."""
-    return f"R$ {valor:.2f}".replace(".", ",")
+def em_reais(centavos: int) -> str:
+    """Formata centavos no padrão brasileiro: 123456 -> 'R$ 1.234,56'."""
+    _inteiro(centavos, "centavos")
+    sinal = "-" if centavos < 0 else ""
+    reais, resto = divmod(abs(centavos), 100)
+    return f"{sinal}R$ {reais:,}".replace(",", ".") + f",{resto:02d}"
+
+
+def converter_para_centavos(texto: str) -> int:
+    """Converte o que o usuário digitou em centavos, sem ambiguidade.
+
+    Aceita ``10``, ``10,5``, ``10,50``, ``10.50``, ``R$ 25,90`` e o formato
+    brasileiro com milhar ``1.000,00``. Recusa o que é ambíguo ou perigoso:
+    ``1.000`` (mil ou um real?), frações de centavo (``0,006``), ``1e5``,
+    ``inf``/``nan``, sinais (``-10``) e dígitos de outros alfabetos.
+    """
+    if not isinstance(texto, str):
+        raise TypeError(f"Esperado texto, recebido {type(texto).__name__}.")
+    limpo = texto.strip()
+    if limpo[:2].upper() == "R$":
+        limpo = limpo[2:].strip()
+
+    for padrao, milhar in ((_MILHAR_BR, True), (_SIMPLES, False)):
+        encontrado = padrao.fullmatch(limpo)
+        if encontrado is None:
+            continue
+        reais_txt, centavos_txt = encontrado.group(1), encontrado.group(2) or ""
+        if milhar:
+            reais_txt = reais_txt.replace(".", "")
+        try:
+            return int(reais_txt) * 100 + int(centavos_txt.ljust(2, "0"))
+        except ValueError:  # número gigante (limite de dígitos do int)
+            break
+    raise ValorInvalido("Formato inválido. Digite valores como 10, 10,50 ou 1.000,00.")
+
+
+def validar_passagem(centavos: int) -> int:
+    _inteiro(centavos, "passagem")
+    if centavos <= 0:
+        raise ValorInvalido("A passagem precisa ser maior que zero.")
+    if centavos > MAX_SALDO:
+        raise LimiteExcedido(f"A passagem não pode passar de {em_reais(MAX_SALDO)}.")
+    return centavos
+
+
+def validar_saldo_inicial(centavos: int) -> int:
+    _inteiro(centavos, "saldo inicial")
+    if centavos < 0:
+        raise ValorInvalido("O saldo inicial não pode ser negativo.")
+    if centavos > MAX_SALDO:
+        raise LimiteExcedido(f"O saldo inicial não pode passar de {em_reais(MAX_SALDO)}.")
+    return centavos
 
 
 def plural(n: int, singular: str, plural_: str) -> str:
     """plural(1, 'viagem', 'viagens') -> '1 viagem'."""
     return f"{n} {singular if n == 1 else plural_}"
-
-
-def parse_valor(texto: object) -> Decimal:
-    """Converte texto como '10' ou '10,50' em Decimal com 2 casas.
-
-    Rejeita lixo, Infinity, NaN e números grandes demais. Valores com mais de
-    2 casas são arredondados para centavos (10,555 -> 10,56).
-    """
-    bruto = str(texto).strip().replace(",", ".")
-    try:
-        valor = Decimal(bruto)
-        if not valor.is_finite():
-            raise ValueError
-        return valor.quantize(CENTAVO, rounding=ROUND_HALF_UP)
-    except (InvalidOperation, ValueError):
-        # InvalidOperation também cobre números gigantes (1e30, 1e999999)
-        raise ValorInvalido("Digite algo como 10 ou 10,50.") from None
-
-
-def parse_recarga(texto: object) -> Decimal:
-    """Como parse_valor, mas exige valor positivo e dentro do limite."""
-    valor = parse_valor(texto)
-    if valor <= 0:
-        raise ValorInvalido("A recarga precisa ser maior que zero.")
-    if valor > RECARGA_MAXIMA:
-        raise ValorInvalido(f"O máximo por recarga é {formatar(RECARGA_MAXIMA)}.")
-    return valor
 
 
 # --------------------------------------------------------------------------
@@ -100,236 +126,117 @@ def parse_recarga(texto: object) -> Decimal:
 @dataclass(frozen=True)
 class Lancamento:
     quando: datetime
-    tipo: str  # "viagem" (paga), "integracao" (grátis) ou "recarga"
-    tarifa: str  # "inteira" ou "meia"
-    valor: Decimal  # sempre >= 0; o sinal vem do tipo
-    saldo_apos: Decimal
-
-    def para_dict(self) -> dict:
-        return {
-            "quando": self.quando.isoformat(timespec="seconds"),
-            "tipo": self.tipo,
-            "tarifa": self.tarifa,
-            "valor": str(self.valor),
-            "saldo_apos": str(self.saldo_apos),
-        }
-
-    @classmethod
-    def de_dict(cls, dados: object) -> "Lancamento":
-        try:
-            if not isinstance(dados, dict):
-                raise ValueError("lançamento não é um objeto")
-            quando = datetime.fromisoformat(dados["quando"])
-            if quando.tzinfo is None:
-                quando = quando.astimezone()
-            tipo, tarifa = dados["tipo"], dados["tarifa"]
-            if tipo not in TIPOS or tarifa not in TARIFAS:
-                raise ValueError("tipo ou tarifa desconhecidos")
-            valor = _decimal_do_arquivo(dados["valor"])
-            saldo_apos = _decimal_do_arquivo(dados["saldo_apos"])
-        except (KeyError, TypeError, ValueError, InvalidOperation) as erro:
-            raise ArquivoInvalido(f"lançamento inválido ({erro})") from None
-        return cls(quando, tipo, tarifa, valor, saldo_apos)
+    tipo: TipoLancamento  # "viagem" (paga), "integracao" (grátis) ou "recarga"
+    tarifa: Tarifa
+    valor: int  # centavos, sempre >= 0; o sinal vem do tipo
+    saldo_apos: int  # centavos
 
 
-def _decimal_do_arquivo(texto: object) -> Decimal:
-    """Lê um valor do arquivo: precisa ser texto, finito, >= 0, com 2 casas."""
-    if not isinstance(texto, str):
-        raise ValueError("valor não é texto")
-    valor = Decimal(texto)
-    if not valor.is_finite() or valor < 0 or valor != valor.quantize(CENTAVO):
-        raise ValueError(f"valor inválido: {texto!r}")
-    return valor
+def agora_local() -> datetime:
+    return datetime.now().astimezone()
 
 
 # --------------------------------------------------------------------------
 # O cartão
 # --------------------------------------------------------------------------
-def _agora_local() -> datetime:
-    return datetime.now().astimezone()
-
-
 class Cartao:
+    """Estado do cartão e regras. Não sabe gravar em lugar nenhum.
+
+    Cada operação cria ``Lancamento`` em ``self.novos``; quem guarda o cartão
+    (armazenamento.py) grava esses lançamentos na mesma transação em que leu
+    o saldo, e é isso que evita perder viagens com dois programas abertos.
+    """
+
     def __init__(
         self,
-        saldo: Decimal = SALDO_INICIAL,
-        passagem: Decimal = PASSAGEM,
-        tarifa: str = "inteira",
-        historico: Optional[list[Lancamento]] = None,
-        agora: Callable[[], datetime] = _agora_local,
+        saldo: int = SALDO_INICIAL,
+        passagem: int = PASSAGEM,
+        tarifa: Tarifa = "inteira",
+        ultima_viagem: Optional[Lancamento] = None,
+        *,
+        max_recarga: int = MAX_RECARGA,
+        max_saldo: int = MAX_SALDO,
+        agora: Callable[[], datetime] = agora_local,
     ) -> None:
-        if passagem <= 0:
-            raise ValorInvalido("A passagem precisa ser maior que zero.")
+        _inteiro(saldo, "saldo")
+        _inteiro(max_recarga, "max_recarga")
+        _inteiro(max_saldo, "max_saldo")
         if saldo < 0:
             raise ValorInvalido("O saldo não pode ser negativo.")
-        if tarifa not in TARIFAS:
-            raise ValueError(f"tarifa desconhecida: {tarifa!r}")
+        if max_recarga <= 0 or max_saldo <= 0:
+            raise ValorInvalido("Os limites precisam ser maiores que zero.")
         self.saldo = saldo
-        self.passagem = passagem
-        self.tarifa = tarifa
-        self.historico: list[Lancamento] = list(historico or [])
+        self.passagem = validar_passagem(passagem)
+        self.tarifa: Tarifa = tarifa
+        self.max_recarga = max_recarga
+        self.max_saldo = max_saldo
+        self.novos: list[Lancamento] = []
+        self._ultima_viagem = ultima_viagem
         self._agora = agora
 
     # ---- consultas ------------------------------------------------------
-    def valor_da_tarifa(self, tarifa: Optional[str] = None) -> Decimal:
-        """Preço da passagem: inteira = valor cheio, meia = metade."""
-        tarifa = tarifa or self.tarifa
-        if tarifa == "meia":
-            return (self.passagem / 2).quantize(CENTAVO, rounding=ROUND_HALF_UP)
+    def valor_da_tarifa(self, tarifa: Optional[Tarifa] = None) -> int:
+        """Inteira = valor cheio; meia = metade, arredondando o centavo para cima."""
+        if (tarifa or self.tarifa) == "meia":
+            return (self.passagem + 1) // 2
         return self.passagem
 
     def integracao_disponivel(self) -> bool:
         """True se a próxima viagem sai de graça.
 
         Vale quando a última viagem foi PAGA há no máximo 2 horas. Uma viagem
-        de integração não gera outra integração (evita viajar de graça para
-        sempre). Recargas no meio do caminho não atrapalham.
+        de integração não gera outra (senão viajaria de graça para sempre), e
+        recargas no meio do caminho não atrapalham.
         """
-        for lancamento in reversed(self.historico):
-            if lancamento.tipo in ("viagem", "integracao"):
-                if lancamento.tipo != "viagem":
-                    return False
-                decorrido = self._agora() - lancamento.quando
-                return timedelta(0) <= decorrido <= JANELA_INTEGRACAO
-        return False
+        ultima = self._ultima_viagem
+        if ultima is None or ultima.tipo != "viagem":
+            return False
+        decorrido = self._agora() - ultima.quando
+        return timedelta(0) <= decorrido <= JANELA_INTEGRACAO
 
     def viagens_possiveis(self) -> int:
-        """Quantas viagens pagas o saldo atual cobre, na tarifa atual."""
-        return int(self.saldo // self.valor_da_tarifa())
+        """Quantas viagens pagas o saldo cobre, na tarifa atual."""
+        return self.saldo // self.valor_da_tarifa()
+
+    def faltam(self) -> int:
+        """Centavos que faltam para a próxima viagem (0 se já dá para ir)."""
+        if self.integracao_disponivel():
+            return 0
+        return max(0, self.valor_da_tarifa() - self.saldo)
 
     # ---- operações ------------------------------------------------------
     def pagar_viagem(self) -> Lancamento:
         """Desconta a passagem (ou aplica a integração grátis)."""
         if self.integracao_disponivel():
-            return self._registrar("integracao", Decimal("0.00"))
+            return self._registrar("integracao", 0)
         valor = self.valor_da_tarifa()
         if self.saldo < valor:
             raise SaldoInsuficiente(self.saldo, valor)
         self.saldo -= valor
         return self._registrar("viagem", valor)
 
-    def recarregar(self, valor: Decimal) -> Lancamento:
-        """Soma uma recarga já validada (use parse_recarga antes)."""
-        if valor <= 0 or valor > RECARGA_MAXIMA:
-            raise ValorInvalido("Valor de recarga fora do permitido.")
+    def recarregar(self, valor: int) -> Lancamento:
+        """Soma uma recarga, respeitando o teto por recarga e o teto de saldo."""
+        _inteiro(valor, "valor")
+        if valor <= 0:
+            raise ValorInvalido("A recarga precisa ser maior que zero.")
+        if valor > self.max_recarga:
+            raise LimiteExcedido(f"O máximo por recarga é {em_reais(self.max_recarga)}.")
+        if self.saldo + valor > self.max_saldo:
+            cabe = max(0, self.max_saldo - self.saldo)
+            raise LimiteExcedido(
+                f"O saldo máximo do cartão é {em_reais(self.max_saldo)}. "
+                f"Agora só cabem mais {em_reais(cabe)}."
+            )
         self.saldo += valor
         return self._registrar("recarga", valor)
 
-    def trocar_tarifa(self, tarifa: str) -> None:
-        if tarifa not in TARIFAS:
-            raise ValueError(f"tarifa desconhecida: {tarifa!r}")
+    def trocar_tarifa(self, tarifa: Tarifa) -> None:
         self.tarifa = tarifa
 
-    def _registrar(self, tipo: str, valor: Decimal) -> Lancamento:
-        lancamento = Lancamento(
-            quando=self._agora(),
-            tipo=tipo,
-            tarifa=self.tarifa,
-            valor=valor,
-            saldo_apos=self.saldo,
-        )
-        self.historico.append(lancamento)
-        del self.historico[:-MAX_HISTORICO]
+    def _registrar(self, tipo: TipoLancamento, valor: int) -> Lancamento:
+        lancamento = Lancamento(self._agora(), tipo, self.tarifa, valor, self.saldo)
+        self.novos.append(lancamento)
+        if tipo != "recarga":
+            self._ultima_viagem = lancamento
         return lancamento
-
-    # ---- (de)serialização ----------------------------------------------
-    def para_dict(self) -> dict:
-        return {
-            "versao": VERSAO_ARQUIVO,
-            "saldo": str(self.saldo),
-            "tarifa": self.tarifa,
-            "historico": [l.para_dict() for l in self.historico],
-        }
-
-    @classmethod
-    def de_dict(
-        cls,
-        dados: object,
-        passagem: Decimal = PASSAGEM,
-        agora: Callable[[], datetime] = _agora_local,
-    ) -> "Cartao":
-        """Reconstrói um cartão validando TUDO: o arquivo é entrada não confiável."""
-        try:
-            if not isinstance(dados, dict):
-                raise ValueError("o arquivo não contém um objeto JSON")
-            if dados.get("versao") != VERSAO_ARQUIVO:
-                raise ValueError(f"versão não suportada: {dados.get('versao')!r}")
-            saldo = _decimal_do_arquivo(dados["saldo"])
-            tarifa = dados["tarifa"]
-            if tarifa not in TARIFAS:
-                raise ValueError(f"tarifa desconhecida: {tarifa!r}")
-            bruto = dados["historico"]
-            if not isinstance(bruto, list):
-                raise ValueError("histórico não é uma lista")
-            historico = [Lancamento.de_dict(item) for item in bruto]
-        except ArquivoInvalido:
-            raise
-        except (KeyError, TypeError, ValueError, InvalidOperation) as erro:
-            raise ArquivoInvalido(str(erro)) from None
-
-        # O último lançamento precisa bater com o saldo gravado. Isso pega
-        # edição manual descuidada (não é segurança: quem editar os dois
-        # campos consistentemente passa. É um cartão de brinquedo!).
-        if historico and historico[-1].saldo_apos != saldo:
-            raise ArquivoInvalido(
-                "o saldo não bate com o último lançamento do extrato"
-            )
-        return cls(saldo, passagem, tarifa, historico[-MAX_HISTORICO:], agora)
-
-
-# --------------------------------------------------------------------------
-# Arquivo de saldo
-# --------------------------------------------------------------------------
-def salvar(cartao: Cartao, caminho: Path) -> None:
-    """Grava o cartão de forma atômica: nunca deixa um arquivo pela metade."""
-    caminho = Path(caminho)
-    caminho.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporario = tempfile.mkstemp(
-        dir=caminho.parent, prefix=caminho.name + ".", suffix=".tmp"
-    )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as arquivo:
-            json.dump(cartao.para_dict(), arquivo, ensure_ascii=False, indent=2)
-            arquivo.write("\n")
-            arquivo.flush()
-            os.fsync(arquivo.fileno())
-        os.replace(temporario, caminho)
-    except BaseException:
-        try:
-            os.unlink(temporario)
-        except OSError:
-            pass
-        raise
-
-
-def carregar(
-    caminho: Path,
-    saldo_inicial: Decimal = SALDO_INICIAL,
-    passagem: Decimal = PASSAGEM,
-    agora: Callable[[], datetime] = _agora_local,
-) -> tuple[Cartao, Optional[str]]:
-    """Carrega o cartão do arquivo. Devolve (cartão, aviso_ou_None).
-
-    - Arquivo inexistente: cartão novo com o saldo inicial.
-    - Arquivo corrompido/incoerente: é movido para 'saldo.json.corrompido-...'
-      (para você poder inspecionar) e começa um cartão novo, com aviso.
-    - Erro de leitura (permissão etc.): propaga OSError. Não sobrescrevemos
-      um arquivo que não conseguimos nem ler.
-    """
-    caminho = Path(caminho)
-    if not caminho.exists():
-        return Cartao(saldo_inicial, passagem, agora=agora), None
-
-    try:
-        dados = json.loads(caminho.read_text(encoding="utf-8"))
-        return Cartao.de_dict(dados, passagem, agora), None
-    except (ValueError, ArquivoInvalido) as erro:
-        # ValueError cobre JSONDecodeError e UnicodeDecodeError
-        carimbo = agora().strftime("%Y%m%d-%H%M%S")
-        destino = caminho.with_name(f"{caminho.name}.corrompido-{carimbo}")
-        os.replace(caminho, destino)
-        aviso = (
-            f"O arquivo de saldo estava inválido ({erro}). "
-            f"Guardei uma cópia em {destino.name} e comecei um cartão novo."
-        )
-        return Cartao(saldo_inicial, passagem, agora=agora), aviso
