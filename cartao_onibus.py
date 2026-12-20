@@ -55,20 +55,25 @@ def main() -> None:
     saldo = SALDO_INICIAL
     print(f"🚌 Bem-vindo! Saldo inicial: {formatar(saldo)}")
 
-    while True:
-        viagens = int(saldo // PASSAGEM)
-        print(f"\n(Dá para fazer {viagens} viagem(ns) com esse saldo)")
-        opcao = input("[Enter] pagar passagem | [r] recarregar | [s] sair: ").strip().lower()
+    try:
+        while True:
+            viagens = int(saldo // PASSAGEM)
+            print(f"\n(Dá para fazer {viagens} viagem(ns) com esse saldo)")
+            opcao = input("[Enter] pagar passagem | [r] recarregar | [s] sair: ").strip().lower()
 
-        if opcao == "":
-            saldo = pagar_passagem(saldo)
-        elif opcao == "r":
-            saldo = recarregar(saldo)
-        elif opcao == "s":
-            print(f"👋 Até logo! Saldo final: {formatar(saldo)}")
-            break
-        else:
-            print("⚠️ Opção inválida.")
+            if opcao == "":
+                saldo = pagar_passagem(saldo)
+            elif opcao == "r":
+                saldo = recarregar(saldo)
+            elif opcao == "s":
+                break
+            else:
+                print("⚠️ Opção inválida.")
+    except (EOFError, KeyboardInterrupt):
+        # Ctrl+D (fim da entrada) ou Ctrl+C: encerra com elegância, sem traceback
+        print()
+
+    print(f"👋 Até logo! Saldo final: {formatar(saldo)}")
 
 
 if __name__ == "__main__":
