@@ -1,0 +1,8 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Saldo do usuário (dado local, não faz parte do código)
+saldo.json
+saldo.json.*
+*.tmp
