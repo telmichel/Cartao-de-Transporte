@@ -77,3 +77,7 @@ python -m unittest -v
 | `cartao.py`         | regras do cartão e leitura/gravação do arquivo (sem `print`)   |
 | `cartao_onibus.py`  | interface de terminal (menu, mensagens, argumentos)            |
 | `test_cartao.py`    | testes das regras e do programa de ponta a ponta               |
+
+## Licença
+
+Distribuído sob a licença MIT. Veja o arquivo [LICENSE](LICENSE).
