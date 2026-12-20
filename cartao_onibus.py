@@ -101,7 +101,13 @@ def criar_parser() -> argparse.ArgumentParser:
         metavar="CAMINHO",
         help=f"traz o saldo e o extrato de um {ARQUIVO_LEGADO.name} das versões antigas "
         f"(sem CAMINHO, usa o {ARQUIVO_LEGADO.name} ao lado do programa). Só funciona "
-        "num cartão sem movimentações; o arquivo antigo é mantido",
+        "num cartão sem movimentações; depois de importar e conferir, o arquivo antigo "
+        "é apagado (veja --manter-json)",
+    )
+    parser.add_argument(
+        "--manter-json",
+        action="store_true",
+        help="com --importar-json: não apaga o arquivo antigo depois de importar",
     )
     return parser
 
@@ -256,15 +262,31 @@ def executar_cli(
         saida("👋 Até logo!")
 
 
-def importar_json(repo: Repositorio, origem: Path, saida: Saida) -> None:
-    """Traz um saldo.json antigo para o cartão. Levanta erro se algo não servir."""
+def importar_json(repo: Repositorio, origem: Path, saida: Saida, *, apagar: bool = False) -> None:
+    """Traz um saldo.json antigo para o cartão e, se pedido, apaga o arquivo antigo.
+
+    O arquivo só é apagado depois de importar E de reler o cartão no banco e
+    conferir saldo e quantidade de movimentações. Se algo falhar, ele fica.
+    """
     dados = ler_json_antigo(origem)
     repo.importar(dados.saldo_inicial, dados.tarifa, dados.lancamentos)
-    saida(
+    if repo.carregar().saldo != dados.saldo or repo.extrato(1)[1] != len(dados.lancamentos):
+        raise ArmazenamentoError(
+            "a conferência depois de importar falhou. O arquivo antigo foi mantido."
+        )
+    resumo = (
         f"📥 Importei {plural(len(dados.lancamentos), 'movimentação', 'movimentações')} "
-        f"de {origem.name} | saldo: {em_reais(dados.saldo)} | tarifa {dados.tarifa}. "
-        "O arquivo antigo foi mantido."
+        f"de {origem.name} | saldo: {em_reais(dados.saldo)} | tarifa {dados.tarifa}."
     )
+    if not apagar:
+        saida(f"{resumo} O arquivo antigo foi mantido.")
+        return
+    try:
+        origem.unlink()
+    except OSError as erro:
+        saida(f"{resumo} Não consegui apagar o arquivo antigo ({erro.strerror or erro}); ele foi mantido.")
+    else:
+        saida(f"{resumo} Conferi tudo e apaguei o arquivo antigo (os dados já estão no cartão).")
 
 
 def _apagar_cartao(caminho: Path) -> None:
@@ -304,7 +326,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     with repo:
         if args.importar_json is not None:
             try:
-                importar_json(repo, args.importar_json, print)
+                apagar = not args.manter_json and caminho is not None
+                importar_json(repo, args.importar_json, print, apagar=apagar)
+                if args.sem_salvar and not args.manter_json:
+                    print("ℹ️ Como --sem-salvar não grava o cartão, o arquivo antigo foi mantido.")
             except (OSError, CartaoError) as erro:
                 print(f"❌ Não consegui importar: {getattr(erro, 'strerror', None) or erro}")
                 return 1

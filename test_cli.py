@@ -8,10 +8,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 from typing import Callable, Iterator, Optional
 
-from armazenamento import abrir
-from cartao_onibus import conversar, executar_cli, main
+from armazenamento import ArmazenamentoError, Repositorio, abrir
+from cartao_onibus import conversar, executar_cli, importar_json, main
+from importacao import ImportacaoInvalida
 from util_testes import JSON_ANTIGO, Relogio
 
 PROGRAMA = Path(__file__).resolve().with_name("cartao_onibus.py")
@@ -241,10 +243,24 @@ class TestImportacaoNoPrograma(unittest.TestCase):
         r = self.rodar("e\ns\n", "--importar-json")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("Importei 4 movimentações", r.stdout)
-        self.assertIn("O arquivo antigo foi mantido", r.stdout)
+        self.assertIn("apaguei o arquivo antigo", r.stdout)
         self.assertIn("Extrato (últimos 4 de 4)", r.stdout)
         self.assertIn("Saldo final: R$ 24,80", r.stdout)
+        self.assertFalse(self.legado.exists())  # importado e conferido: pode apagar
+        self.assertIn("Saldo final: R$ 24,80", self.rodar("s\n").stdout)  # e os dados seguem no cartão
+
+    def test_manter_json_nao_apaga(self):
+        r = self.rodar("s\n", "--importar-json", "--manter-json")
+        self.assertIn("O arquivo antigo foi mantido", r.stdout)
         self.assertEqual(self.legado.read_text(encoding="utf-8"), JSON_ANTIGO)  # intacto
+
+    def test_sem_salvar_nunca_apaga(self):
+        """Sem gravar o cartão, apagar o arquivo antigo faria os dados sumirem de vez."""
+        r = self.rodar("s\n", "--sem-salvar", "--importar-json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Importei 4 movimentações", r.stdout)
+        self.assertIn("o arquivo antigo foi mantido", r.stdout)
+        self.assertEqual(self.legado.read_text(encoding="utf-8"), JSON_ANTIGO)
 
     def test_cartao_importado_e_lembrado_na_proxima_vez(self):
         self.rodar("s\n", "--importar-json")
@@ -268,6 +284,7 @@ class TestImportacaoNoPrograma(unittest.TestCase):
         self.legado.rename(outro)
         r = self.rodar("s\n", "--importar-json", str(outro))
         self.assertIn("Importei 4 movimentações de backup_antigo.json", r.stdout)
+        self.assertFalse(outro.exists())
 
     def test_recusa_se_o_cartao_ja_tem_movimentacoes(self):
         self.rodar("\ns\n")  # cria cartão novo e paga uma viagem
@@ -276,6 +293,7 @@ class TestImportacaoNoPrograma(unittest.TestCase):
         self.assertIn("já tem movimentações", r.stdout)
         self.assertIn("--resetar", r.stdout)
         self.assertNotIn("Traceback", r.stderr)
+        self.assertEqual(self.legado.read_text(encoding="utf-8"), JSON_ANTIGO)  # NÃO apagou
         self.assertIn("Saldo final: R$ 16,20", self.rodar("s\n").stdout)  # cartão intacto
 
     def test_resetar_junto_substitui_o_cartao(self):
@@ -283,6 +301,7 @@ class TestImportacaoNoPrograma(unittest.TestCase):
         r = self.rodar("s\n", "--importar-json", "--resetar")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("Saldo final: R$ 24,80", r.stdout)
+        self.assertFalse(self.legado.exists())
 
     def test_arquivos_ruins_dao_erro_claro_sem_traceback(self):
         casos = {
@@ -297,12 +316,67 @@ class TestImportacaoNoPrograma(unittest.TestCase):
                 self.assertEqual(r.returncode, 1)
                 self.assertIn("Não consegui importar", r.stdout)
                 self.assertNotIn("Traceback", r.stderr)
+                self.assertEqual(self.legado.read_text(encoding="utf-8"), conteudo)  # NÃO apagou
 
     def test_arquivo_inexistente(self):
         r = self.rodar("s\n", "--importar-json", str(self.pasta / "nao_existe.json"))
         self.assertEqual(r.returncode, 1)
         self.assertIn("Não consegui importar", r.stdout)
         self.assertNotIn("Traceback", r.stderr)
+
+
+class TestImportarJsonSeguranca(unittest.TestCase):
+    """O que acontece quando algo dá errado DEPOIS de importar e ANTES de apagar."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.origem = Path(self.tmp.name) / "saldo.json"
+        self.origem.write_text(JSON_ANTIGO, encoding="utf-8")
+        self.saida: list[str] = []
+
+    def test_falha_ao_apagar_nao_derruba_e_os_dados_ficam(self):
+        repo, _ = abrir(None)
+        self.addCleanup(repo.close)
+        with mock.patch.object(Path, "unlink", side_effect=PermissionError(13, "Permissão negada")):
+            importar_json(repo, self.origem, self.saida.append, apagar=True)  # não levanta
+        self.assertIn("Não consegui apagar o arquivo antigo", self.saida[0])
+        self.assertTrue(self.origem.exists())
+        self.assertEqual(repo.carregar().saldo, 2_480)  # a importação valeu
+
+    def test_conferencia_que_falha_mantem_o_arquivo(self):
+        class RepoQueNaoGrava(Repositorio):
+            def importar(self, *args, **kwargs):  # finge que importou, mas não gravou nada
+                return None
+
+        repo = RepoQueNaoGrava(":memory:")
+        self.addCleanup(repo.close)
+        with self.assertRaises(ArmazenamentoError) as ctx:
+            importar_json(repo, self.origem, self.saida.append, apagar=True)
+        self.assertIn("conferência", str(ctx.exception))
+        self.assertEqual(self.origem.read_text(encoding="utf-8"), JSON_ANTIGO)  # NÃO apagou
+        self.assertEqual(self.saida, [])  # e não disse que deu certo
+
+    def test_conferencia_pega_movimento_faltando_mesmo_com_saldo_certo(self):
+        class RepoQueSumiuComUm(Repositorio):
+            def extrato(self, limite):  # saldo correto, mas um movimento "desapareceu"
+                linhas, total = super().extrato(limite)
+                return linhas, total - 1
+
+        repo = RepoQueSumiuComUm(":memory:")
+        self.addCleanup(repo.close)
+        with self.assertRaises(ArmazenamentoError) as ctx:
+            importar_json(repo, self.origem, self.saida.append, apagar=True)
+        self.assertIn("conferência", str(ctx.exception))
+        self.assertTrue(self.origem.exists())  # NÃO apagou
+
+    def test_importacao_invalida_mantem_o_arquivo(self):
+        self.origem.write_text("{ quebrado", encoding="utf-8")
+        repo, _ = abrir(None)
+        self.addCleanup(repo.close)
+        with self.assertRaises(ImportacaoInvalida):
+            importar_json(repo, self.origem, self.saida.append, apagar=True)
+        self.assertTrue(self.origem.exists())
 
 
 if __name__ == "__main__":

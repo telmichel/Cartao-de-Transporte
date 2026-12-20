@@ -57,6 +57,7 @@ python cartao_onibus.py --arquivo meu_cartao.sqlite3   # onde guardar o cartão
 python cartao_onibus.py --sem-salvar             # não usa arquivo (só nesta execução)
 python cartao_onibus.py --resetar                # apaga o cartão salvo e recomeça
 python cartao_onibus.py --importar-json          # traz o saldo.json de versões antigas
+python cartao_onibus.py --importar-json --manter-json   # importa, mas não apaga o saldo.json
 ```
 
 ## Onde fica o cartão
@@ -94,7 +95,12 @@ python cartao_onibus.py --importar-json caminho/antigo.json   # ou outro arquivo
 
 - Se o programa encontrar um `saldo.json` e o cartão ainda estiver vazio, ele só
   **avisa** como importar. Nada é importado sozinho.
-- O arquivo antigo **é mantido**, intacto.
+- Depois de importar, o programa **confere** (saldo e número de movimentações) e só
+  então **apaga o arquivo antigo**, porque os dados já estão no cartão. Se a
+  conferência falhar, ou se não for possível apagar, o arquivo é mantido e o
+  programa avisa.
+- O arquivo antigo também é mantido com `--manter-json` e com `--sem-salvar`
+  (que não grava o cartão, então apagar o arquivo perderia os dados).
 - Só funciona num cartão **sem movimentações** (senão tudo seria contado em
   dobro). Para substituir um cartão que já tem uso, junte `--resetar`, que
   **apaga o cartão atual**.
